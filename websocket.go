@@ -16,7 +16,13 @@ type WSMessage struct {
 	Type  int    `json:"type"`            // Message type (Text, Binary, etc.)
 	Data  []byte `json:"data"`            // Raw message data
 	Event string `json:"event,omitempty"` // Optional event name
-	Error error  `json:"error,omitempty"` // Error if any
+	Error error  `json:"-"`
+}
+
+// wsOutgoing is an internal type for the send channel.
+type wsOutgoing struct {
+	messageType int
+	data        []byte
 }
 
 // WSConfig holds WebSocket configuration.
@@ -52,7 +58,7 @@ func DefaultWSConfig() *WSConfig {
 type WSConnection struct {
 	conn      *websocket.Conn
 	config    *WSConfig
-	send      chan []byte
+	send      chan wsOutgoing
 	done      chan struct{}
 	closeOnce sync.Once
 	mu        sync.RWMutex
@@ -96,12 +102,12 @@ func (u *WSUpgrader) Upgrade(w http.ResponseWriter, r *http.Request, responseHea
 		return nil, fmt.Errorf("websocket upgrade failed: %w", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(r.Context())
 
 	wsConn := &WSConnection{
 		conn:   conn,
 		config: u.config,
-		send:   make(chan []byte, 256),
+		send:   make(chan wsOutgoing, 256),
 		done:   make(chan struct{}),
 		ctx:    ctx,
 		cancel: cancel,
@@ -113,11 +119,7 @@ func (u *WSUpgrader) Upgrade(w http.ResponseWriter, r *http.Request, responseHea
 		return nil, err
 	}
 	conn.SetPongHandler(func(string) error {
-		err = conn.SetReadDeadline(time.Now().Add(u.config.PongWait))
-		if err != nil {
-			return err
-		}
-		return nil
+		return conn.SetReadDeadline(time.Now().Add(u.config.PongWait))
 	})
 	conn.SetReadLimit(u.config.MaxMessageSize)
 
@@ -151,8 +153,8 @@ func (ws *WSConnection) OnClose(handler func()) {
 	ws.onClose = handler
 }
 
-// Send sends a message to the WebSocket (non-blocking).
-func (ws *WSConnection) Send(data []byte) error {
+// sendMessage is the internal send implementation.
+func (ws *WSConnection) sendMessage(messageType int, data []byte) error {
 	ws.mu.RLock()
 	defer ws.mu.RUnlock()
 
@@ -161,13 +163,23 @@ func (ws *WSConnection) Send(data []byte) error {
 	}
 
 	select {
-	case ws.send <- data:
+	case ws.send <- wsOutgoing{messageType: messageType, data: data}:
 		return nil
 	case <-ws.ctx.Done():
 		return fmt.Errorf("connection context cancelled")
 	default:
 		return fmt.Errorf("send buffer full")
 	}
+}
+
+// Send sends a text message to the WebSocket (non-blocking).
+func (ws *WSConnection) Send(data []byte) error {
+	return ws.sendMessage(websocket.TextMessage, data)
+}
+
+// SendBinary sends a binary message to the WebSocket (non-blocking).
+func (ws *WSConnection) SendBinary(data []byte) error {
+	return ws.sendMessage(websocket.BinaryMessage, data)
 }
 
 // SendText sends a text message.
@@ -241,16 +253,15 @@ func (ws *WSConnection) Context() context.Context {
 // readPump handles incoming messages.
 func (ws *WSConnection) readPump() {
 	defer func(ws *WSConnection) {
-		err := ws.Close()
-		if err != nil {
-			_ = fmt.Errorf("failed to close websocket connection: %w", err)
+		if err := ws.Close(); err != nil {
+			ws.handleError(fmt.Errorf("failed to close websocket connection: %w", err))
 		}
 	}(ws)
 
 	for {
 		messageType, message, err := ws.conn.ReadMessage()
 		if err != nil {
-			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
+			if websocket.IsUnexpectedCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
 				ws.handleError(fmt.Errorf("unexpected close: %w", err))
 			}
 			return
@@ -292,7 +303,7 @@ func (ws *WSConnection) writePump() {
 
 	for {
 		select {
-		case message, ok := <-ws.send:
+		case msg, ok := <-ws.send:
 			err := ws.conn.SetWriteDeadline(time.Now().Add(ws.config.WriteWait))
 			if err != nil {
 				return
@@ -305,7 +316,7 @@ func (ws *WSConnection) writePump() {
 				return
 			}
 
-			if err = ws.conn.WriteMessage(websocket.TextMessage, message); err != nil {
+			if err = ws.conn.WriteMessage(msg.messageType, msg.data); err != nil {
 				ws.handleError(err)
 				return
 			}
